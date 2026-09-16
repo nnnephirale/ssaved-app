@@ -423,6 +423,39 @@
             display: block;
             transition: transform 0.5s var(--ease);
         }
+        /* Placeholder for a card captured by text (a URL + note) whose
+           screenshot hasn't been added yet — imagePath is null. Without this the
+           app rendered <img src=""> and every awaiting card showed a broken
+           image. Same #EFEEEB ground as .shot, so it reads as a quiet empty
+           frame rather than an error. */
+        .shot-placeholder {
+            position: absolute; inset: 0;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            gap: 0.5rem;
+            padding: 1rem;
+            text-align: center;
+            color: hsl(30deg 8% 52%);
+            background:
+                repeating-linear-gradient(
+                    -45deg,
+                    transparent 0 10px,
+                    hsl(30deg 8% 88% / 0.5) 10px 11px);
+        }
+        .shot-placeholder .ph, .shot-placeholder i { font-size: 1.75rem; opacity: 0.7; }
+        .shot-placeholder .microlabel { max-width: 90%; line-height: 1.3; }
+        .card.is-awaiting .shot { cursor: default; }
+        /* "N need screenshots" banner above the grid. */
+        .awaiting-banner {
+            display: flex; align-items: center; gap: 0.5rem;
+            margin: 0 auto 1rem; width: fit-content; max-width: 100%;
+            padding: 0.4rem 0.85rem;
+            border-radius: 999px;
+            background: hsl(30deg 8% 88% / 0.55);
+            color: hsl(30deg 8% 42%);
+            box-shadow: inset 0 0 0 1px hsl(30deg 8% 62% / 0.18);
+        }
+        .awaiting-banner i { font-size: 1rem; opacity: 0.75; }
         /* NO pointer-events: none here. It used to be, and it cost the right-click
            menu its "Save image as…": with the <img> transparent to hit-testing the
            context target was the wrapping div, and a div holds no image to offer.
@@ -2042,7 +2075,14 @@
         // still work for someone who has no secret; writes need the secret, which only she has.
         // That is a tightening: the old setup had a public bucket AND `USING (true)` policies,
         // so anyone with a share link could delete the collection.
-        const WORKER_URL = 'https://deposits.nnnephirale.workers.dev';
+        // SSaved's OWN Worker. Until Aug 2026 this pointed at deposits' Worker
+        // (both apps shared one Worker + one R2 bucket), which meant SSaved's
+        // public, unauthenticated reads spent the journal's request budget — on
+        // 28 Aug that tripped the Workers free-plan daily cap (error 1027) and
+        // took both apps dark at once. SSaved now has its own Worker over its own
+        // bucket, so this URL is SSaved's alone. The write secret is still read
+        // from SSaved's own localStorage key below (never from deposits' record).
+        const WORKER_URL = 'https://ssaved.nnnephirale.workers.dev';
         const SECRET_KEY = 'ssaved_worker_secret';
         let workerSecret = null;
         try { workerSecret = localStorage.getItem(SECRET_KEY) || null; } catch (e) {}
@@ -2797,6 +2837,17 @@
 
         // --- RENDER ---
         let gridEntranceDone = false;
+        // Cards captured from text (a URL + note pushed by the agent) have no
+        // screenshot yet. Surface how many so the owner knows what still needs a
+        // shot. Returns '' when there are none, so the banner only ever shows
+        // when it has something to say.
+        function awaitingBannerHTML() {
+            const n = appData.cards.filter(c => !c.deletedAt && !c.imageUrl).length;
+            if (!n) return '';
+            const label = n === 1 ? '1 card needs a screenshot' : `${n} cards need screenshots`;
+            return `<div class="awaiting-banner"><i class="ph ph-image" aria-hidden="true"></i><span class="microlabel">${label}</span></div>`;
+        }
+
         function render(restoreId = null) {
             const wrapper = document.getElementById('folderWrapper');
             const empty = document.getElementById('emptyState');
@@ -2812,7 +2863,7 @@
                 return;
             }
             empty.classList.add('hidden');
-            wrapper.innerHTML = '';
+            wrapper.innerHTML = awaitingBannerHTML();
 
             // The slide-up entrance is a page-load flourish, nothing more. render()
             // runs on every folder toggle, delete and view switch, and replaying it
@@ -3197,7 +3248,7 @@
                     <i class="ph-fill ph-funnel text-3xl mb-3 text-neutral-300"></i>
                     <p class="text-xs">No screenshots in the selected folders</p>
                 </div>`;
-            wrapper.innerHTML = `<div class="feed-layout flex flex-col gap-4">${filterPanel}${feedGrid}${feedEmpty}</div>`;
+            wrapper.innerHTML = `${awaitingBannerHTML()}<div class="feed-layout flex flex-col gap-4">${filterPanel}${feedGrid}${feedEmpty}</div>`;
             applyFeedFilter();   // paint the current filter onto the fresh DOM
 
             requestAnimationFrame(() => initAllNotesCollapsible());
@@ -3220,14 +3271,25 @@
             const isSelected = selectionMode && selectedCardIds.has(c.id);
             const selClass = isSelected ? 'is-selected' : '';
 
+            // A card captured from text (URL + note) has no screenshot yet:
+            // imagePath/imageUrl is empty. Show a placeholder frame instead of a
+            // broken <img>, and tag the card so the banner can count it.
+            const awaiting = !c.imageUrl;
+            const shotInner = awaiting
+                ? `<div class="shot-placeholder">
+                       <i class="ph ph-image" aria-hidden="true"></i>
+                       <span class="microlabel">Needs a screenshot</span>
+                   </div>`
+                : `<img src="${c.imageUrl}" class="shot-img" loading="lazy" alt="">`;
+
             return `
             <div id="card-${c.id}" ${dragAttrs}
                  ${restoreAttr}
                  style="view-transition-name: card-${c.id}"
-                 class="card ${selClass} ${isRestored} ${pulse} ${enter}">
+                 class="card ${selClass} ${isRestored} ${pulse} ${enter} ${awaiting ? 'is-awaiting' : ''}">
 
                 <div class="shot" onclick="cardTap(event, ${c.id})">
-                    <img src="${c.imageUrl}" class="shot-img" loading="lazy" alt="">
+                    ${shotInner}
 
                     ${isSelected ? '<div class="selection-check"><i class="ph-bold ph-check"></i></div>' : ''}
                     ${isFavourite(c.id) ? '<i class="ph-fill ph-star fav-star" title="Favourite"></i>' : ''}
@@ -3912,7 +3974,9 @@
                     <div class="look-stamp look-stamp-fav"><i class="ph-fill ph-star text-3xl"></i></div>
 
                     <div class="look-image-wrap" id="lookImageWrap">
-                        <img src="${card.imageUrl}" alt="">
+                        ${card.imageUrl
+                            ? `<img src="${card.imageUrl}" alt="">`
+                            : `<div class="shot-placeholder"><i class="ph ph-image" aria-hidden="true"></i><span class="microlabel">Needs a screenshot</span></div>`}
                         ${hasLink ? `<div class="look-open-hint"><i class="ph-bold ph-arrow-up-right text-xs"></i><span class="microlabel">Open</span></div>` : ''}
                     </div>
 
