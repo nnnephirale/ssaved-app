@@ -444,7 +444,20 @@
         }
         .shot-placeholder .ph, .shot-placeholder i { font-size: 1.75rem; opacity: 0.7; }
         .shot-placeholder .microlabel { max-width: 90%; line-height: 1.3; }
-        .card.is-awaiting .shot { cursor: default; }
+        /* An awaiting card is fillable: tapping the frame opens the picker and
+           attaches a screenshot to this card. So it reads as tappable — a
+           pointer cursor and a small lift/darken on hover, in the same
+           monochrome tokens as the rest of the placeholder. In selection mode
+           the tap selects instead, and the whole card dims, so no hover there. */
+        .card.is-awaiting .shot { cursor: pointer; }
+        .card.is-awaiting .shot-placeholder { transition: color 0.2s var(--ease); }
+        .card.is-awaiting .shot-placeholder .ph,
+        .card.is-awaiting .shot-placeholder i { transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+        @media (hover: hover) and (pointer: fine) {
+            .card.is-awaiting:not(.is-selected):hover .shot-placeholder { color: hsl(30deg 8% 40%); }
+            .card.is-awaiting:not(.is-selected):hover .shot-placeholder .ph,
+            .card.is-awaiting:not(.is-selected):hover .shot-placeholder i { opacity: 0.95; transform: scale(1.06); }
+        }
         /* "N need screenshots" banner above the grid. */
         .awaiting-banner {
             display: flex; align-items: center; gap: 0.5rem;
@@ -3274,11 +3287,14 @@
             // A card captured from text (URL + note) has no screenshot yet:
             // imagePath/imageUrl is empty. Show a placeholder frame instead of a
             // broken <img>, and tag the card so the banner can count it.
+            // Awaiting cards are fillable: tapping the frame (cardTap → below)
+            // opens the OS picker and attaches a shot to THIS card in place, so
+            // the placeholder reads as a call to action, not an error state.
             const awaiting = !c.imageUrl;
             const shotInner = awaiting
                 ? `<div class="shot-placeholder">
-                       <i class="ph ph-image" aria-hidden="true"></i>
-                       <span class="microlabel">Needs a screenshot</span>
+                       <i class="ph ph-plus-circle" aria-hidden="true"></i>
+                       <span class="microlabel">Add screenshot</span>
                    </div>`
                 : `<img src="${c.imageUrl}" class="shot-img" loading="lazy" alt="">`;
 
@@ -5665,6 +5681,12 @@
         function cardTap(e, id) {
             if (e.target.closest('button')) return;
             if (selectionMode) { toggleCardSelection(id); return; }
+            // A card with no screenshot yet (pushed in from Second Brain as a
+            // URL + note) is fillable in place: the tap opens the picker instead
+            // of the link. Selection mode is handled above, so a tap there still
+            // selects and never uploads.
+            const c = appData.cards.find(x => x.id === id);
+            if (c && !c.imageUrl) { pickScreenshotFor(id); return; }
             openProfile(id);
         }
 
@@ -5673,6 +5695,92 @@
             if (!c) return;
             if (!c.link || c.link === '#') { toast('No link on this one yet'); return; }
             openExternal(c.link);
+        }
+
+        // --- ATTACH A SCREENSHOT TO AN EXISTING CARD ---
+        // Distinct from the upload tray (handleFiles → processUploadEntry), which
+        // CREATES cards. Here the card already exists — it came in from Second
+        // Brain as a URL + note with an empty imagePath — and we only fill that
+        // shot in place: no new card, no reorder, no OCR (it already carries its
+        // username and link). Same image-PUT + saveState plumbing, same rollback
+        // discipline as processUploadEntry.
+        function pickScreenshotFor(cardId) {
+            if (!canWrite()) {
+                toast('Read-only — add the write key in settings to attach a screenshot', { id: 'ro', duration: 5000 });
+                return;
+            }
+            // Build and click the input inside this same tap: WebKit only opens
+            // the picker while it's still inside the user gesture (see triggerUpload).
+            // A throwaway input, not the multi-file #fileInput, so onchange routes
+            // here and never into handleFiles' new-card path.
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'image/*';
+            input.style.display = 'none';
+            input.onchange = () => {
+                const file = input.files && input.files[0];
+                input.remove();
+                if (file) attachScreenshotToCard(cardId, file);
+            };
+            document.body.appendChild(input);
+            input.click();
+        }
+
+        async function attachScreenshotToCard(cardId, file) {
+            const card = appData.cards.find(c => c.id === cardId);
+            // Card gone, or already filled (another device beat us to it) — nothing to do.
+            if (!card || card.imageUrl) return;
+
+            const imagePath = `${collectionId}/${cardId}.png`;
+            const cardEl = document.getElementById(`card-${cardId}`);
+            cardEl?.classList.add('animate-pulse-subtle');
+            toast('Adding screenshot…', { id: 'attach-' + cardId, spinner: true, duration: Infinity });
+
+            // Optimistic: fill the card BEFORE the write, because saveState
+            // serialises appData — saving first would persist the old empty shot.
+            // Keep the previous values so a failed write rolls back cleanly, the
+            // way processUploadEntry splices its speculative card back out.
+            const prevImagePath = card.imagePath ?? null;
+            const prevImageUrl = card.imageUrl ?? '';
+            card.imagePath = imagePath;
+            card.imageUrl = getPublicImageUrl(imagePath);
+
+            try {
+                const slash = imagePath.indexOf('/');
+                const upRes = await cloudFetch(
+                    '/s/' + encodeURIComponent(imagePath.slice(0, slash)) +
+                    '/img/' + encodeURIComponent(imagePath.slice(slash + 1)),
+                    { method: 'PUT', headers: { 'content-type': file.type || 'image/png' }, body: file },
+                    120000   // a full-size phone screenshot on a phone connection needs room
+                );
+                if (upRes.status === 401) throw new Error('write key rejected (401) — re-enter it from the collection sheet');
+                if (!upRes.ok) throw new Error('HTTP ' + upRes.status + ' uploading the image');
+
+                const { error: dbError } = await saveState({ immediate: true });
+                if (dbError) throw new Error(String(dbError));
+            } catch (e) {
+                console.error('Attach screenshot failed:', e);
+                // Roll back to awaiting — the shot did not land, and leaving a
+                // filled-looking card that isn't stored is exactly the lie the
+                // upload path guards against.
+                card.imagePath = prevImagePath;
+                card.imageUrl = prevImageUrl;
+                cardEl?.classList.remove('animate-pulse-subtle');
+                dismissToast('attach-' + cardId);
+                toast('Couldn\'t add screenshot', {
+                    id: 'attachfail-' + cardId, duration: 8000,
+                    actionLabel: 'Retry', action: () => { dismissToast('attachfail-' + cardId); attachScreenshotToCard(cardId, file); }
+                });
+                return;
+            }
+
+            // Committed: image stored, row written. Flip this card from
+            // placeholder to the real screenshot in place; the awaiting banner
+            // recounts and drops by one on the re-render. No reorder — the card
+            // keeps its order field, we just repaint it.
+            dismissToast('attach-' + cardId);
+            transitionRender([cardId]);
+            preloadImages();
         }
 
         window.addEventListener('keydown', (e) => {
