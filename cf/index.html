@@ -2234,6 +2234,7 @@
                 // Update URL without reload
                 updateUrl();
                 hideLoading();
+                ocrPendingCards();
             } catch (error) {
                 console.error('Init error:', error);
                 setLoadingText('Error: ' + error.message);
@@ -2358,6 +2359,7 @@
                 suggestions: c.suggestions || [],
                 deletedAt: c.deletedAt || null,
                 confirmed: !!c.confirmed,
+                needsOcr: !!c.needsOcr,
                 isScanning: false
             })).sort((a, b) => a.order - b.order);
 
@@ -2766,6 +2768,67 @@
         // Callers mutate appData and call saveState(); it coalesces and writes once.
         let saveTimer = null, savePending = false, saveInFlight = null;
 
+        // Cards written by someone else — the iOS Shortcut posts straight to the Worker's /add.
+        // Replaying our state over theirs on a 412 would drop them, so fold them in first.
+        const goneIds = new Set();
+        function mergeNewCards(doc) {
+            const known = new Set(appData.cards.map(c => c.id));
+            const fresh = (doc.cards || []).filter(c => !known.has(c.id) && !goneIds.has(c.id) && !c.deletedAt);
+            if (!fresh.length) return 0;
+            const folderIds = new Set(appData.folders.map(f => f.id));
+            appData.cards.unshift(...fresh.map(c => ({
+                id: c.id, username: c.username || '', notes: c.notes || '', link: c.link || '#',
+                imageUrl: getPublicImageUrl(c.imagePath), imagePath: c.imagePath,
+                folderId: folderIds.has(c.folderId) ? c.folderId : inboxId,
+                order: c.order, createdAt: c.createdAt || null, suggestions: c.suggestions || [],
+                deletedAt: null, confirmed: !!c.confirmed, needsOcr: !!c.needsOcr,
+                isScanning: false, linkMode: false
+            })));
+            return fresh.length;
+        }
+
+        // Coming back from Photos after sharing: show what the Shortcut just added. Read-only —
+        // docEtag is left alone so our next write still gets the 412 that merges properly.
+        async function pullNewCards() {
+            if (!collectionId) return;
+            try {
+                const res = await cloudFetch('/s/' + encodeURIComponent(collectionId));
+                if (!res.ok) return;
+                const n = mergeNewCards(await res.json());
+                if (n) { render(); toast(`${n} new from your phone`, { id: 'pulled', duration: 3000 }); }
+            } catch (e) {}
+            ocrPendingCards();
+        }
+
+        // Shortcut cards arrive without a username. Read it here, one at a time, from the
+        // stored image. Needs the write key, since the result is saved.
+        let ocrPendingRunning = false;
+        async function ocrPendingCards() {
+            if (ocrPendingRunning || !canWrite()) return;
+            ocrPendingRunning = true;
+            try {
+                let card;
+                while ((card = appData.cards.find(c => c.needsOcr && !c.deletedAt))) {
+                    card.needsOcr = false;
+                    if (!card.username && card.imagePath) {
+                        try {
+                            const res = await fetch(getPublicImageUrl(card.imagePath));
+                            if (res.ok) await Promise.race([
+                                ocrCard(card, await res.blob()),
+                                new Promise(r => setTimeout(r, 45000))
+                            ]);
+                        } catch (e) { console.error('Pending OCR failed:', e); }
+                    }
+                    await saveState();
+                }
+            } finally {
+                ocrPendingRunning = false;
+            }
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') pullNewCards();
+        });
+
         function saveState(opts = {}) {
             if (!canWrite()) {
                 toast('Read-only — add the write key in settings to save changes', { id: 'ro', duration: 5000 });
@@ -2790,7 +2853,7 @@
                         id: c.id, username: c.username, notes: c.notes, link: c.link,
                         imagePath: c.imagePath, folderId: c.folderId, order: c.order,
                         createdAt: c.createdAt, suggestions: c.suggestions, deletedAt: c.deletedAt || null,
-                        confirmed: !!c.confirmed
+                        confirmed: !!c.confirmed, needsOcr: !!c.needsOcr
                     }))
                 });
                 const headers = { 'content-type': 'application/json' };
@@ -2805,6 +2868,7 @@
                         if (isRetry) { toast('Changes clash with another device — reload', { duration: 8000 }); return { error: 'conflict' }; }
                         const cur = await (await cloudFetch('/s/' + encodeURIComponent(collectionId))).json();
                         docEtag = cur.etag || null;
+                        mergeNewCards(cur);
                         savePending = true;
                         saveInFlight = null;
                         return flushState(true);
@@ -5923,6 +5987,7 @@
             const idx = appData.cards.findIndex(c => c.id === cardId);
             if (idx === -1) return;
             appData.cards.splice(idx, 1);
+            goneIds.add(cardId);
             await saveState();
             transitionRender();
         }
