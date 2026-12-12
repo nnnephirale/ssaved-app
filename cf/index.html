@@ -2772,6 +2772,18 @@
         // Replaying our state over theirs on a 412 would drop them, so fold them in first.
         const goneIds = new Set();
         function mergeNewCards(doc) {
+            // A card deleted elsewhere stays deleted here — replaying ours would bring it back.
+            let removed = 0;
+            for (const rc of doc.cards || []) {
+                if (!rc.deletedAt) continue;
+                const lc = appData.cards.find(c => c.id === rc.id);
+                if (lc && !lc.deletedAt) {
+                    lc.deletedAt = rc.deletedAt;
+                    schedulePermanentDeletion(lc.id, lc.deletedAt);
+                    removed++;
+                }
+            }
+            if (removed) render();
             const known = new Set(appData.cards.map(c => c.id));
             const fresh = (doc.cards || []).filter(c => !known.has(c.id) && !goneIds.has(c.id) && !c.deletedAt);
             if (!fresh.length) return 0;
