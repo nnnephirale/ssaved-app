@@ -444,7 +444,18 @@
         }
         .shot-placeholder .ph, .shot-placeholder i { font-size: 1.75rem; opacity: 0.7; }
         .shot-placeholder .microlabel { max-width: 90%; line-height: 1.3; }
-        .card.is-awaiting .shot { cursor: default; }
+        /* Tapping the empty frame opens the picker for THIS card (the link is
+           still in the info sheet). Read-only/view mode keeps the old tap. */
+        .card.is-awaiting .shot { cursor: pointer; }
+        .card.is-awaiting .shot-placeholder { transition: background-color 0.2s var(--ease), color 0.2s var(--ease); }
+        @media (hover: hover) and (pointer: fine) {
+            .card.is-awaiting .shot:hover .shot-placeholder { color: hsl(30deg 8% 32%); background-color: hsl(30deg 8% 84% / 0.35); }
+        }
+        .card.is-awaiting.is-drop-target .shot-placeholder {
+            color: hsl(30deg 8% 28%);
+            background-color: hsl(30deg 8% 80% / 0.45);
+            box-shadow: inset 0 0 0 2px hsl(30deg 8% 50% / 0.45);
+        }
         /* "N need screenshots" banner above the grid. */
         .awaiting-banner {
             display: flex; align-items: center; gap: 0.5rem;
@@ -1775,7 +1786,7 @@
              colliding with it. Lives INSIDE the header so it tracks its height. -->
         <div id="scrollEdge"></div>
 
-        <input type="file" id="fileInput" multiple accept="image/*" class="hidden view-hide" onchange="handleFiles(this.files)">
+        <input type="file" id="fileInput" multiple accept="image/*" class="hidden view-hide" onchange="handleFiles(this.files); this.value = ''">
     </header>
 
     <main id="mainContainer" class="shell px-4 md:px-6 pb-6 relative min-h-screen">
@@ -3275,10 +3286,11 @@
             // imagePath/imageUrl is empty. Show a placeholder frame instead of a
             // broken <img>, and tag the card so the banner can count it.
             const awaiting = !c.imageUrl;
+            const canAttach = awaiting && !viewMode && canWrite();
             const shotInner = awaiting
                 ? `<div class="shot-placeholder">
-                       <i class="ph ph-image" aria-hidden="true"></i>
-                       <span class="microlabel">Needs a screenshot</span>
+                       <i class="ph ${canAttach ? 'ph-image-square' : 'ph-image'}" aria-hidden="true"></i>
+                       <span class="microlabel">${canAttach ? 'Needs a screenshot<br>Tap to add' : 'Needs a screenshot'}</span>
                    </div>`
                 : `<img src="${c.imageUrl}" class="shot-img" loading="lazy" alt="">`;
 
@@ -5343,14 +5355,29 @@
             failed:    { label: 'Failed',        cls: 'is-failed' }
         };
 
-        function handleFiles(files) {
+        function handleFiles(files, opts = {}) {
             if (!files || !files.length) return;
+
+            // An awaiting card to fill: from a tap on its placeholder (the
+            // picker) or a drop onto it. Reset at once, like the folder target.
+            // A drop says explicitly where it landed (or null), so a picker the
+            // user cancelled earlier can't redirect it.
+            const attachId = ('attachCardId' in opts) ? opts.attachCardId : attachTargetCardId;
+            attachTargetCardId = null;
+            const attachCard = (attachId != null && isAwaitingCard(attachId))
+                ? appData.cards.find(c => c.id === attachId) : null;
+            // A card already queued for a shot shouldn't get a second one.
+            const alreadyQueued = attachCard && uploadEntries.some(e =>
+                e.attachCardId === attachCard.id && e.state !== 'done');
 
             // Resolve destination folder: the per-folder add button sets a
             // target; otherwise fall back to Inbox. Reset immediately so a
-            // later global upload isn't misrouted.
-            const destFolderId = (uploadTargetFolderId && appData.folders.some(f => f.id === uploadTargetFolderId))
-                ? uploadTargetFolderId : getInboxId();
+            // later global upload isn't misrouted. Extra files picked while
+            // filling an awaiting card land in that card's folder.
+            const destFolderId = (attachCard && appData.folders.some(f => f.id === attachCard.folderId))
+                ? attachCard.folderId
+                : (uploadTargetFolderId && appData.folders.some(f => f.id === uploadTargetFolderId))
+                    ? uploadTargetFolderId : getInboxId();
             uploadTargetFolderId = null;
 
             // Expand the destination folder if it's collapsed so the new
@@ -5361,17 +5388,19 @@
                 saveFolderToDB(destFolder);
             }
 
-            for (const file of [...files]) {
+            [...files].forEach((file, i) => {
+                if (file.type && !file.type.startsWith('image/')) return;
                 uploadEntries.push({
                     uid: ++uploadUid,
                     file,
                     name: file.name || 'screenshot.png',
                     thumb: URL.createObjectURL(file),
                     destFolderId,
+                    attachCardId: (attachCard && !alreadyQueued && i === 0) ? attachCard.id : null,
                     state: 'queued',
                     cardId: null
                 });
-            }
+            });
             renderTray();
             runUploadQueue();
         }
@@ -5399,6 +5428,12 @@
 
         async function processUploadEntry(entry) {
             const setState = s => { entry.state = s; renderTray(); };
+            if (entry.attachCardId != null) {
+                // The card may have been deleted or filled while this waited in
+                // the queue. Then it's just a new screenshot like any other.
+                if (isAwaitingCard(entry.attachCardId)) return attachUploadEntry(entry, setState);
+                entry.attachCardId = null;
+            }
             setState('uploading');
 
             const id = Date.now() + entry.uid;
@@ -5476,10 +5511,69 @@
             setState('done');
         }
 
+        // Fill an awaiting card. Same two writes as a new upload, in the same
+        // order: image first, then the document. The card only gains its
+        // imagePath once the image is stored, and loses it again if the
+        // document write fails, so a failure leaves it awaiting rather than
+        // pointing at something the document never recorded.
+        async function attachUploadEntry(entry, setState) {
+            setState('uploading');
+            const card = appData.cards.find(c => c.id === entry.attachCardId);
+            // Per-attempt name: a retry after a half-failed write never reuses a
+            // key, and the immutable image cache can't serve a stale object.
+            const imagePath = `${collectionId}/${card.id}-${Date.now()}.png`;
+            const prev = { imagePath: card.imagePath, imageUrl: card.imageUrl };
+            try {
+                const slash = imagePath.indexOf('/');
+                const upRes = await cloudFetch(
+                    '/s/' + encodeURIComponent(imagePath.slice(0, slash)) +
+                    '/img/' + encodeURIComponent(imagePath.slice(slash + 1)),
+                    { method: 'PUT', headers: { 'content-type': entry.file.type || 'image/png' }, body: entry.file },
+                    120000
+                );
+                if (upRes.status === 401) throw new Error('write key rejected (401) — re-enter it from the collection sheet');
+                if (!upRes.ok) throw new Error('HTTP ' + upRes.status + ' uploading the image');
+
+                card.imagePath = imagePath;
+                card.imageUrl = getPublicImageUrl(imagePath);
+                const { error: dbError } = await saveState({ immediate: true });
+                if (dbError) throw new Error(String(dbError));
+            } catch (e) {
+                console.error('Attach failed:', e);
+                Object.assign(card, prev);
+                entry.error = e.message || String(e);
+                toast('Upload failed: ' + entry.error, { id: 'upfail', duration: 8000 });
+                return setState('failed');
+            }
+
+            entry.cardId = card.id;
+            try {
+                render([card.id]);
+                preloadImages();
+            } catch (e) {
+                console.error('Post-attach render failed:', e);
+            }
+
+            // The card already has the link it was captured with, so OCR only
+            // offers suggestions here; it never rewrites username or link.
+            setState('reading');
+            card.isScanning = true;
+            try {
+                await Promise.race([
+                    ocrCard(card, entry.file, { suggestOnly: true }),
+                    new Promise(r => setTimeout(r, 45000))
+                ]);
+            } catch (e) {
+                console.error('OCR failed:', e);
+            }
+            card.isScanning = false;
+            setState('done');
+        }
+
         // `file` is the original local File — crop from that, never from the
         // freshly-uploaded remote URL. OCR is best-effort: a failure here must
         // leave a perfectly good card behind, not fail the upload.
-        async function ocrCard(card, file) {
+        async function ocrCard(card, file, opts = {}) {
             const finishScanning = () => {
                 const actual = appData.cards.find(x => x.id === card.id);
                 if (actual) {
@@ -5502,6 +5596,20 @@
 
                 const actual = appData.cards.find(x => x.id === card.id);
                 if (!actual) return;
+                if (opts.suggestOnly) {
+                    // Keep the captured link unless it never had one.
+                    const keep = actual.link && actual.link !== '#';
+                    Object.assign(actual, keep
+                        ? { suggestions: valid, isScanning: false }
+                        : { username: best, link: best ? `https://instagram.com/${best}` : '#', suggestions: valid, isScanning: false });
+                    await saveCardToDB(actual);
+                    document.getElementById(`card-${actual.id}`)?.classList.remove('animate-pulse-subtle');
+                    if (cardInfoId === actual.id && document.activeElement !== document.getElementById('ciInput')) {
+                        renderCardInfoField();
+                        renderCardInfoSuggestions(false);
+                    }
+                    return;
+                }
                 Object.assign(actual, {
                     username: best,
                     // An empty read used to write "https://instagram.com/" — and
@@ -5657,6 +5765,7 @@
         let uploadTargetFolderId = null;
         function triggerUpload(folderId = null) {
             uploadTargetFolderId = folderId;
+            attachTargetCardId = null;
             document.getElementById('fileInput').click();
         }
         
@@ -5665,7 +5774,26 @@
         function cardTap(e, id) {
             if (e.target.closest('button')) return;
             if (selectionMode) { toggleCardSelection(id); return; }
+            if (isAwaitingCard(id) && !viewMode && canWrite()) { triggerAttach(id); return; }
             openProfile(id);
+        }
+
+        // --- ATTACH A SCREENSHOT TO AN AWAITING CARD ---
+        // Cards pushed by ssaved-push.mjs arrive with imagePath = null. Until
+        // Sep 2026 nothing could ever fill that in: every upload path built a
+        // NEW card, so the awaiting one sat at "Needs a screenshot" for good.
+        // These route a picked or dropped image onto the existing card instead.
+        let attachTargetCardId = null;
+        function isAwaitingCard(id) {
+            const c = appData.cards.find(x => x.id === id);
+            return !!c && !c.deletedAt && !c.imagePath;
+        }
+        function triggerAttach(cardId) {
+            attachTargetCardId = cardId;
+            uploadTargetFolderId = null;
+            // onchange clears the input after every pick, so choosing the same
+            // file again (here or from the add button) still fires.
+            document.getElementById('fileInput').click();
         }
 
         function openProfile(id) {
@@ -5872,20 +6000,35 @@
             if (viewMode) return;
             const ov = document.getElementById('dragOverlay');
             let c = 0;
+            let hoverCard = null;
+            const setHover = el => {
+                if (el === hoverCard) return;
+                hoverCard?.classList.remove('is-drop-target');
+                hoverCard = el;
+                hoverCard?.classList.add('is-drop-target');
+            };
+            // Only while files are being dragged, and only onto a card that's
+            // waiting for one. Read-only can't write, so it never targets.
+            const awaitingUnder = e => (canWrite() && e.dataTransfer?.types?.includes('Files'))
+                ? e.target?.closest?.('.card.is-awaiting') : null;
             ['dragenter','dragleave','dragover','drop'].forEach(evt => window.addEventListener(evt, e => {
                 e.preventDefault();
+                if (evt === 'dragover') setHover(awaitingUnder(e));
                 if (evt === 'dragenter' && e.dataTransfer.types.includes('Files')) { 
                     c++; 
                     ov.classList.remove('opacity-0'); 
                 }
                 if (evt === 'dragleave') { 
                     c--; 
-                    if(c === 0) ov.classList.add('opacity-0'); 
+                    if(c === 0) { ov.classList.add('opacity-0'); setHover(null); }
                 }
                 if (evt === 'drop') { 
                     c = 0; 
                     ov.classList.add('opacity-0'); 
-                    if(e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); 
+                    const target = awaitingUnder(e);
+                    setHover(null);
+                    const attachCardId = target ? Number(target.id.replace('card-', '')) : null;
+                    if(e.dataTransfer.files.length) handleFiles(e.dataTransfer.files, { attachCardId }); 
                 }
             }));
         }
