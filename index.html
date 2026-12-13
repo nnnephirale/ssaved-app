@@ -5489,8 +5489,89 @@
         }
 
         // --- UTILS ---
-        function transitionRender(ids) { 
-            document.startViewTransition ? document.startViewTransition(() => render(ids)) : render(ids); 
+        // Layout changes (delete, move, undo, reorder, selection) used to run a
+        // page-wide view transition around render(). render() rebuilds every
+        // card, so every <img> was a new element: the "after" snapshot caught
+        // the grid with its screenshots blank and re-decoding, and the root
+        // crossfade dissolved the whole page into that. It read as a reload.
+        //
+        // Now it's FLIP over the rebuilt grid, and nothing is reloaded:
+        //  1. measure every card where it is now
+        //  2. render() as before
+        //  3. give each surviving card back its old, already-decoded <img>
+        //  4. measure again; each card that moved starts at its old spot and
+        //     slides to the new one. A card that left fades out where it stood,
+        //     a card that arrived fades in.
+        // Only cards on or near the screen animate; the rest just land.
+        const reduceMotionMQ = window.matchMedia ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+        const FLIP_MS = 460;
+        const FLIP_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+        function transitionRender(ids) {
+            const wrapper = document.getElementById('folderWrapper');
+            if (!wrapper) return render(ids);
+            const animate = !(reduceMotionMQ && reduceMotionMQ.matches) && !!Element.prototype.animate;
+
+            // 1. FIRST
+            const before = new Map();
+            wrapper.querySelectorAll('.card[id^="card-"]').forEach(el => {
+                const r = el.getBoundingClientRect();
+                before.set(el.id, { el, r, img: el.querySelector('img.shot-img') });
+            });
+
+            render(ids);
+
+            // 3. Reuse decoded images (writes, all together, before any read)
+            const after = [...wrapper.querySelectorAll('.card[id^="card-"]')];
+            after.forEach(el => {
+                const old = before.get(el.id);
+                const img = el.querySelector('img.shot-img');
+                if (old && old.img && img && old.img.complete &&
+                    old.img.getAttribute('src') === img.getAttribute('src')) {
+                    img.replaceWith(old.img);
+                }
+            });
+            if (!animate) return;
+
+            // 4. LAST, then INVERT + PLAY
+            const vh = window.innerHeight, pad = vh * 0.25;
+            const near = r => r.width > 0 && r.bottom > -pad && r.top < vh + pad;
+            const restored = new Set(Array.isArray(ids) ? ids.map(id => `card-${id}`) : []);
+            after.forEach(el => {
+                const old = before.get(el.id);
+                before.delete(el.id);
+                const r = el.getBoundingClientRect();
+                if (!old || !old.r.width) {
+                    // Arrived (undo, or a move into view). The restore glow has
+                    // its own entrance; don't stack a second one on it.
+                    if (near(r) && !restored.has(el.id) && !el.classList.contains('animate-restore')) {
+                        el.animate([{ opacity: 0, transform: 'scale(0.96)' }, { opacity: 1, transform: 'none' }],
+                            { duration: 320, easing: FLIP_EASE, delay: 120, fill: 'backwards' });
+                    }
+                    return;
+                }
+                const dx = old.r.left - r.left, dy = old.r.top - r.top;
+                if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+                if (!near(r) && !near(old.r)) return;
+                el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }],
+                    { duration: FLIP_MS, easing: FLIP_EASE });
+            });
+
+            // Left the grid (deleted, or moved into a collapsed folder): fade the
+            // old element out on top of the page, exactly where it stood.
+            before.forEach(({ el, r }) => {
+                if (!near(r)) return;
+                Object.assign(el.style, {
+                    position: 'fixed', left: r.left + 'px', top: r.top + 'px',
+                    width: r.width + 'px', height: r.height + 'px',
+                    margin: '0', zIndex: '20', pointerEvents: 'none'
+                });
+                el.removeAttribute('id');
+                document.body.appendChild(el);
+                el.animate([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.92)' }],
+                    { duration: 240, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' })
+                  .onfinish = () => el.remove();
+            });
         }
         // #saveIndicator was deleted from the markup in the mobile streamline
         // (1526564) — toasts are the feedback channel now and a successful save
