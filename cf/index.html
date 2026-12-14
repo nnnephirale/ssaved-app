@@ -333,7 +333,24 @@
             transition: opacity 0.18s var(--ease);
         }
         .fl-grip:active, .fl-row.is-dragging .fl-grip { opacity: 0.5; cursor: grabbing; }
+        /* A dragged card or group is over this name: drop moves it here. */
         .frail-item.is-drop-target { color: #3b82f6; }
+        .frail-item.is-drop-target .frail-name {
+            text-decoration: underline;
+            text-decoration-thickness: 2px;
+            text-underline-offset: 0.18em;
+        }
+        /* Move / Delete on the blue selection pill */
+        .sel-action {
+            display: inline-flex; align-items: center; gap: 0.3rem;
+            height: 1.75rem; padding: 0 0.6rem;
+            border-radius: 999px;
+            font-size: 0.75rem; font-weight: 500; color: #fff;
+            transition: background-color 0.15s;
+        }
+        .sel-action i { font-size: 0.85rem; }
+        .sel-action:hover { background: rgb(59 130 246); }
+        .sel-action:active { background: rgb(96 165 250); }
         .folder-drop-active .folder-grid-area {
             background-color: rgba(59, 130, 246, 0.05);
             border-radius: 1rem;
@@ -2064,8 +2081,11 @@
     <div id="toastRoot"></div>
 
     <div id="selectionToolbar" style="bottom: calc(1.5rem + var(--sab))" class="fixed left-1/2 -translate-x-1/2 bg-blue-600 backdrop-blur-md text-white pl-5 pr-3 py-2.5 rounded-full shadow-2xl flex items-center gap-3 hidden z-50">
-        <span id="selectionCount" class="text-xs font-medium">0 selected</span>
-        <button onclick="exitSelectionMode()" class="w-7 h-7 flex items-center justify-center hover:bg-blue-500 rounded-full transition-colors"><i class="ph-bold ph-x text-sm"></i></button>
+        <span id="selectionCount" class="text-xs font-medium whitespace-nowrap">0 selected</span>
+        <span class="w-px h-4 bg-white/30" aria-hidden="true"></span>
+        <button onclick="openMoveSelection()" class="sel-action" aria-label="Move selected to a folder"><i class="ph-bold ph-folder-simple-dashed"></i><span>Move</span></button>
+        <button onclick="deleteSelected()" class="sel-action" aria-label="Delete selected"><i class="ph-bold ph-trash"></i><span>Delete</span></button>
+        <button onclick="exitSelectionMode()" class="w-7 h-7 flex items-center justify-center hover:bg-blue-500 rounded-full transition-colors" aria-label="Done selecting"><i class="ph-bold ph-x text-sm"></i></button>
     </div>
     
     <div id="dragOverlay" class="fixed inset-0 bg-neutral-900/5 backdrop-blur-sm z-50 pointer-events-none opacity-0 flex items-center justify-center transition-opacity duration-200">
@@ -2464,7 +2484,8 @@
                 if (currentScrollY < 0) return;
                 if (edge) edge.classList.toggle('is-on', currentScrollY > 24);
                 if (Math.abs(currentScrollY - lastScrollY) < 6) return;
-                if (performance.now() < scrollLockUntil) { lastScrollY = currentScrollY; return; }
+                // A drag holds the header open: the rail's names are drop targets.
+                if (performance.now() < scrollLockUntil || dragState) { lastScrollY = currentScrollY; return; }
                 // Measured: the old gates (6px delta past 60px of travel) meant the
                 // wordmark did not tuck until you were 72px down, which on a phone
                 // is most of a flick — long enough that it read as never happening.
@@ -3846,6 +3867,57 @@
             modal.classList.add('flex');
         }
 
+        // The same picker, for everything selected. Selection is always within
+        // one folder (selectionFolderId), which is the one ticked here.
+        function openMoveSelection() {
+            const n = selectedCardIds.size;
+            const modal = document.getElementById('tagOverview');
+            const list = document.getElementById('tagOverviewList');
+            const subtitle = document.getElementById('tagOverviewSubtitle');
+            if (!n || !modal || !list) return;
+
+            modal.querySelector('h2').textContent = 'Move to folder';
+            if (subtitle) subtitle.textContent = n === 1 ? '1 screenshot' : `${n} screenshots`;
+
+            list.innerHTML = appData.folders.map(f => `
+                <button onclick="moveSelectionTo('${f.id}')"
+                        class="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-left transition-colors ${f.id === selectionFolderId ? 'bg-neutral-100' : 'hover:bg-neutral-50 active:bg-neutral-100'}">
+                    <span class="flex items-center gap-2.5 min-w-0">
+                        <i class="ph-bold ph-folder text-neutral-400 shrink-0"></i>
+                        <span class="text-sm text-neutral-700 truncate">${escapeHtml(f.name)}</span>
+                    </span>
+                    ${f.id === selectionFolderId ? '<i class="ph-bold ph-check text-neutral-400 shrink-0"></i>' : ''}
+                </button>`).join('');
+
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function moveSelectionTo(folderId) {
+            closeTagOverview();
+            if (!selectedCardIds.size) return;
+            if (folderId === selectionFolderId) { exitSelectionMode(); return; }
+            handleFolderDropMultiple(folderId);
+        }
+
+        // Soft-delete everything selected with ONE timestamp, so Undo can bring
+        // the whole batch back together (triggerUndo restores every card that
+        // shares the newest deletedAt).
+        async function deleteSelected() {
+            const ids = [...selectedCardIds];
+            if (!ids.length) return;
+            const at = new Date().toISOString();
+            ids.forEach(id => {
+                const c = appData.cards.find(x => x.id === id);
+                if (!c || c.deletedAt) return;
+                c.deletedAt = at;
+                schedulePermanentDeletion(id, at);
+            });
+            exitSelectionMode();   // the render: the cards fade, the rest slide in
+            updateUndoUI();
+            await saveState();
+        }
+
         async function moveCardToFolder(id, folderId) {
             closeTagOverview();
             const card = appData.cards.find(c => c.id === id);
@@ -4729,6 +4801,7 @@
             reindexCards(targetFolderId);
             sourceFolderIds.forEach(fid => reindexCards(fid));
             exitSelectionMode();
+            toast(`Moved ${cardsToMove.length} to ${getFolderName(targetFolderId)}`);
 
             // Batch DB update
             const { error: moveError } = await saveState({ immediate: true });
@@ -4821,7 +4894,7 @@
                 e.preventDefault();
                 dragState.x = e.clientX; dragState.y = e.clientY;
                 positionGhost(e.clientX, e.clientY);
-                autoScroll(e.clientY);
+                if (!railScrollAt(e.clientX, e.clientY)) autoScroll(e.clientY);
                 if (!dragState.rafPending) {
                     dragState.rafPending = true;
                     requestAnimationFrame(reorderPreview);
@@ -4923,7 +4996,8 @@
                 offsetX: pressInfo.x - rect.left, offsetY: pressInfo.y - rect.top,
                 x: pressInfo.x, y: pressInfo.y, curFolderId: anchorCard.folderId,
                 scale: Math.min(1, 220 / rect.width), // shrink big ghosts so the drop gap stays visible
-                lastKey: null, rafPending: false, expanded: []
+                lastKey: null, rafPending: false, expanded: [],
+                railTarget: null   // folder id of the rail name under the pointer
             };
             pressInfo = null;
 
@@ -4931,6 +5005,8 @@
             if (multi) ids.filter(x => x !== anchorId).forEach(x => document.getElementById(`card-${x}`)?.classList.add('card-hidden'));
 
             document.body.classList.add('global-dragging');
+            // Open the header so the rail's folder names can take the drop.
+            if (layoutMode === 'folders') document.getElementById('mainHeader')?.classList.remove('is-tucked');
             // Hand scrolling back to the browser for the duration of the drag —
             // autoScroll()'s scrollBy and Lenis's rAF lerp would fight otherwise.
             lenis?.stop();
@@ -4947,6 +5023,30 @@
             dragState.ghost.style.transform = `translate(${x - dragState.offsetX * s}px, ${y - dragState.offsetY * s}px) scale(${s})`;
         }
 
+        // Over the rail, the page must not scroll (the rail sits in the top
+        // autoscroll band). Near its ends, the rail itself scrolls instead, so
+        // names past the edge can be reached. Returns true while over it.
+        function railScrollAt(x, y) {
+            const rail = document.getElementById('folderRail');
+            if (!rail || rail.classList.contains('is-off')) return false;
+            const r = rail.getBoundingClientRect();
+            if (!r.height || y < r.top || y > r.bottom) return false;
+            const edge = 56, speed = 10;
+            if (x < r.left + edge) rail.scrollLeft -= speed;
+            else if (x > r.right - edge) rail.scrollLeft += speed;
+            return true;
+        }
+
+        function setRailTarget(folderId) {
+            if (!dragState || dragState.railTarget === folderId) return;
+            dragState.railTarget = folderId;
+            document.querySelectorAll('.frail-item.is-drop-target').forEach(el => el.classList.remove('is-drop-target'));
+            if (folderId) {
+                document.querySelector(`.frail-item[data-folder-id="${CSS.escape(folderId)}"]`)?.classList.add('is-drop-target');
+                clearFolderHighlights();
+            }
+        }
+
         function autoScroll(y) {
             const margin = 90, speed = 14;
             if (y < margin) window.scrollBy(0, -speed);
@@ -4958,6 +5058,11 @@
             dragState.rafPending = false;
             const { x, y } = dragState;
             const el = document.elementFromPoint(x, y);
+            // A folder name in the rail: dropping there moves the card (or the
+            // group) into that folder. The grid isn't touched while it's held.
+            const railItem = el && el.closest('.frail-item[data-folder-id]');
+            if (railItem) { setRailTarget(railItem.dataset.folderId); return; }
+            setRailTarget(null);
             const section = el && el.closest('section[id^="folder-"]');
             if (!section) return;
             const targetFolderId = section.id.replace('folder-', '');
@@ -5052,6 +5157,7 @@
             dragState = null;
             ds.ghost.remove();
             document.body.classList.remove('global-dragging');
+            document.querySelectorAll('.frail-item.is-drop-target').forEach(el => el.classList.remove('is-drop-target'));
             lenis?.start();
             clearFolderHighlights();
             try { document.getElementById('folderWrapper').releasePointerCapture(ds.pointerId); } catch (err) {}
@@ -5071,8 +5177,18 @@
             });
 
             if (ds.multi) {
-                if (ds.curFolderId && ds.curFolderId !== ds.srcFolderId) handleFolderDropMultiple(ds.curFolderId);
+                const dest = ds.railTarget || ds.curFolderId;
+                if (dest && dest !== ds.srcFolderId) handleFolderDropMultiple(dest);
                 else exitSelectionMode();
+                return;
+            }
+
+            // Single card dropped on a rail name: a plain move into that folder.
+            // Any preview reshuffle on the way up is dropped with the rebuild.
+            if (ds.railTarget) {
+                if (selectionMode) { selectionMode = false; selectedCardIds.clear(); selectionFolderId = null; updateSelectionToolbar(); }
+                if (ds.railTarget !== ds.srcFolderId) moveCardToFolder(ds.anchorId, ds.railTarget);
+                else transitionRender();
                 return;
             }
 
@@ -6115,11 +6231,11 @@
 
             if (!deletedCard) return;
 
-            // Cancel permanent deletion timer
-            cancelPermanentDeletion(deletedCard.id);
-
+            // A multi-select delete stamps every card with the same time, so
+            // the newest timestamp IS the last delete, however many it took.
             const previousDeletedAt = deletedCard.deletedAt;
-            deletedCard.deletedAt = null;
+            const batch = appData.cards.filter(c => c.deletedAt === previousDeletedAt);
+            batch.forEach(c => { cancelPermanentDeletion(c.id); c.deletedAt = null; });
 
             // Re-render optimistically: the card slides back in now. The DB
             // write is still what actually saves it. If it fails and we say
@@ -6132,8 +6248,7 @@
             const { error } = await saveState({ immediate: true });
             if (error) {
                 console.error('Restore failed:', error);
-                deletedCard.deletedAt = previousDeletedAt;
-                schedulePermanentDeletion(deletedCard.id, previousDeletedAt);
+                batch.forEach(c => { c.deletedAt = previousDeletedAt; schedulePermanentDeletion(c.id, previousDeletedAt); });
                 transitionRender();
                 updateUndoUI();
                 toast('Restore failed — still deleted', { duration: 8000,
