@@ -2255,6 +2255,7 @@
                 updateUrl();
                 hideLoading();
                 ocrPendingCards();
+                setTimeout(makeThumbsPending, 2500);   // after first paint settles
             } catch (error) {
                 console.error('Init error:', error);
                 setLoadingText('Error: ' + error.message);
@@ -2373,6 +2374,8 @@
                 link: c.link || '#',
                 imageUrl: getPublicImageUrl(c.imagePath),
                 imagePath: c.imagePath,
+                thumbPath: c.thumbPath || null,
+                thumbUrl: getPublicImageUrl(c.thumbPath),
                 folderId: c.folderId || actualInboxId,
                 order: c.order,
                 createdAt: c.createdAt || null,
@@ -2812,6 +2815,7 @@
             appData.cards.unshift(...fresh.map(c => ({
                 id: c.id, username: c.username || '', notes: c.notes || '', link: c.link || '#',
                 imageUrl: getPublicImageUrl(c.imagePath), imagePath: c.imagePath,
+                thumbPath: c.thumbPath || null, thumbUrl: getPublicImageUrl(c.thumbPath),
                 folderId: folderIds.has(c.folderId) ? c.folderId : inboxId,
                 order: c.order, createdAt: c.createdAt || null, suggestions: c.suggestions || [],
                 deletedAt: null, confirmed: !!c.confirmed, needsOcr: !!c.needsOcr,
@@ -2831,6 +2835,7 @@
                 if (n) { render(); toast(`${n} new from your phone`, { id: 'pulled', duration: 3000 }); }
             } catch (e) {}
             ocrPendingCards();
+            makeThumbsPending();
         }
 
         // Shortcut cards arrive without a username. Read it here, one at a time, from the
@@ -2862,19 +2867,146 @@
             if (document.visibilityState === 'visible') pullNewCards();
         });
 
+        // --- THUMBNAILS ---
+        // The originals are full-resolution phone PNGs: ~5 MB and 1206x2622 each,
+        // ~12.6 MB of memory apiece once decoded. A grid of a hundred asks a phone
+        // for well over a gigabyte, and iOS Safari answers by silently dropping
+        // images (blank cards) or reloading the tab. The grid now shows a ~720px
+        // JPEG instead (~80 KB, ~4.5 MB decoded); the Look view and Save keep the
+        // original. Thumbnails are made here in the browser, since the Worker
+        // has nothing to resize with: from the local file on upload, or from the
+        // stored original for everything that predates this (and for the iOS
+        // Shortcut's cards). One at a time, in the background, write key only.
+        const THUMB_W = 720;
+        const thumbSources = new Map();   // card id -> local File, so a fresh upload isn't re-downloaded
+        let thumbsRunning = false;
+
+        async function makeThumbBlob(blob) {
+            let bmp = null, w, h, src;
+            try {
+                bmp = await createImageBitmap(blob);
+                src = bmp; w = bmp.width; h = bmp.height;
+            } catch (e) {
+                // Older Safari: decode through an <img> instead.
+                src = await new Promise((res, rej) => {
+                    const img = new Image();
+                    const u = URL.createObjectURL(blob);
+                    img.onload = () => { URL.revokeObjectURL(u); res(img); };
+                    img.onerror = () => { URL.revokeObjectURL(u); rej(new Error('undecodable image')); };
+                    img.src = u;
+                });
+                w = src.naturalWidth; h = src.naturalHeight;
+            }
+            try {
+                if (!w || !h) throw new Error('empty image');
+                const tw = Math.min(THUMB_W, w), th = Math.round(h * tw / w);
+                const canvas = document.createElement('canvas');
+                canvas.width = tw; canvas.height = th;
+                const ctx = canvas.getContext('2d');
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(src, 0, 0, tw, th);
+                const out = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82));
+                canvas.width = canvas.height = 0;   // let Safari reclaim the backing store now
+                if (!out) throw new Error('could not encode thumbnail');
+                return out;
+            } finally {
+                bmp?.close?.();
+            }
+        }
+
+        async function makeThumbsPending() {
+            if (thumbsRunning || !canWrite() || viewMode || !collectionId) return;
+            thumbsRunning = true;
+            const failed = new Set();
+            let made = 0;
+            try {
+                let card;
+                while ((card = appData.cards.find(c =>
+                        !c.deletedAt && c.imagePath && !c.thumbPath && !failed.has(c.id)))) {
+                    try {
+                        const imagePath = card.imagePath;
+                        let blob = thumbSources.get(card.id);
+                        if (!blob) {
+                            const res = await fetch(getPublicImageUrl(imagePath), { signal: withDeadline(60000) });
+                            if (!res.ok) throw new Error('HTTP ' + res.status + ' reading the original');
+                            blob = await res.blob();
+                        }
+                        const thumb = await makeThumbBlob(blob);
+                        const slash = imagePath.indexOf('/');
+                        const base = imagePath.slice(slash + 1).replace(/\.[^.]+$/, '');
+                        const thumbPath = `${imagePath.slice(0, slash)}/${base}.t.jpg`;
+                        const up = await cloudFetch(
+                            '/s/' + encodeURIComponent(imagePath.slice(0, slash)) +
+                            '/img/' + encodeURIComponent(thumbPath.slice(slash + 1)),
+                            { method: 'PUT', headers: { 'content-type': 'image/jpeg' }, body: thumb }, 60000);
+                        if (!up.ok) throw new Error('HTTP ' + up.status + ' storing the thumbnail');
+                        // The card may have been re-shot or deleted while this ran.
+                        if (card.imagePath === imagePath && !card.deletedAt) {
+                            card.thumbPath = thumbPath;
+                            card.thumbUrl = getPublicImageUrl(thumbPath);
+                            // Batched: a backlog of a hundred is ~15 writes, not 100.
+                            if (++made % 8 === 0) saveState();
+                        }
+                        thumbSources.delete(card.id);
+                    } catch (e) {
+                        console.warn('Thumbnail failed for', card.id, e);
+                        failed.add(card.id);   // try again next load, not in a loop now
+                    }
+                    // Breathe between images so scrolling and typing stay smooth.
+                    await new Promise(r => (window.requestIdleCallback
+                        ? requestIdleCallback(r, { timeout: 1500 }) : setTimeout(r, 200)));
+                }
+            } finally {
+                thumbsRunning = false;
+                if (made % 8) saveState();
+            }
+        }
+
         function saveState(opts = {}) {
             if (!canWrite()) {
                 toast('Read-only — add the write key in settings to save changes', { id: 'ro', duration: 5000 });
                 return Promise.resolve({ error: 'read-only' });
             }
             savePending = true;
-            clearTimeout(saveTimer);
-            if (opts.immediate) return flushState();
-            return new Promise(res => { saveTimer = setTimeout(() => res(flushState()), 600); });
+            // At most 600ms after the FIRST request, not after the last. The old
+            // timer restarted on every call, so a steady trickle of saves (the
+            // thumbnail backfill, a long typing run) could hold a delete or a
+            // move back indefinitely — and each restart orphaned the earlier
+            // caller's promise, so `await saveState()` there never returned.
+            // Every caller now gets the result of the write that carried it.
+            return new Promise(res => {
+                saveWaiters.push(res);
+                if (opts.immediate) { clearTimeout(saveTimer); fireSave(); }
+                else if (!saveTimer) saveTimer = setTimeout(fireSave, 600);
+            });
+        }
+        let saveWaiters = [];
+        function fireSave() {
+            saveTimer = null;
+            const waiters = saveWaiters;
+            saveWaiters = [];
+            const result = flushState();
+            waiters.forEach(r => r(result));
         }
 
+        let saveFollowUp = null;
         async function flushState(isRetry) {
-            if (saveInFlight) return saveInFlight;      // one writer at a time
+            // One writer at a time. A change made while a write is on its way
+            // used to be answered with THAT write's promise: the caller heard
+            // "saved" for a body that never held its change, and nothing sent
+            // it until some later edit happened to. Now it queues exactly one
+            // follow-up write, which every such caller shares.
+            if (saveInFlight) {
+                if (!saveFollowUp) {
+                    const current = saveInFlight;
+                    saveFollowUp = current.catch(() => {}).then(() => {
+                        saveFollowUp = null;
+                        savePending = true;
+                        return flushState(isRetry);
+                    });
+                }
+                return saveFollowUp;
+            }
             if (!savePending) return { error: null };
             savePending = false;
             saveInFlight = (async () => {
@@ -2884,7 +3016,8 @@
                     })),
                     cards: appData.cards.map(c => ({
                         id: c.id, username: c.username, notes: c.notes, link: c.link,
-                        imagePath: c.imagePath, folderId: c.folderId, order: c.order,
+                        imagePath: c.imagePath, thumbPath: c.thumbPath || null,
+                        folderId: c.folderId, order: c.order,
                         createdAt: c.createdAt, suggestions: c.suggestions, deletedAt: c.deletedAt || null,
                         confirmed: !!c.confirmed, needsOcr: !!c.needsOcr
                     }))
@@ -3389,7 +3522,7 @@
                        <i class="ph ${canAttach ? 'ph-image-square' : 'ph-image'}" aria-hidden="true"></i>
                        <span class="microlabel">${canAttach ? 'Needs a screenshot<br>Tap to add' : 'Needs a screenshot'}</span>
                    </div>`
-                : `<img src="${c.imageUrl}" class="shot-img" loading="lazy" alt="">`;
+                : `<img src="${c.thumbUrl || c.imageUrl}" class="shot-img" loading="lazy" decoding="async" alt="">`;
 
             return `
             <div id="card-${c.id}" ${dragAttrs}
@@ -3867,10 +4000,15 @@
             modal.classList.add('flex');
         }
 
-        // The same picker, for everything selected. Selection is always within
-        // one folder (selectionFolderId), which is the one ticked here.
+        // The same picker, for everything selected. A folder is ticked only when
+        // the whole selection already lives there.
+        function selectionHomeFolder() {
+            const homes = new Set(appData.cards.filter(c => selectedCardIds.has(c.id)).map(c => c.folderId));
+            return homes.size === 1 ? [...homes][0] : null;
+        }
         function openMoveSelection() {
             const n = selectedCardIds.size;
+            const home = selectionHomeFolder();
             const modal = document.getElementById('tagOverview');
             const list = document.getElementById('tagOverviewList');
             const subtitle = document.getElementById('tagOverviewSubtitle');
@@ -3881,12 +4019,12 @@
 
             list.innerHTML = appData.folders.map(f => `
                 <button onclick="moveSelectionTo('${f.id}')"
-                        class="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-left transition-colors ${f.id === selectionFolderId ? 'bg-neutral-100' : 'hover:bg-neutral-50 active:bg-neutral-100'}">
+                        class="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-left transition-colors ${f.id === home ? 'bg-neutral-100' : 'hover:bg-neutral-50 active:bg-neutral-100'}">
                     <span class="flex items-center gap-2.5 min-w-0">
                         <i class="ph-bold ph-folder text-neutral-400 shrink-0"></i>
                         <span class="text-sm text-neutral-700 truncate">${escapeHtml(f.name)}</span>
                     </span>
-                    ${f.id === selectionFolderId ? '<i class="ph-bold ph-check text-neutral-400 shrink-0"></i>' : ''}
+                    ${f.id === home ? '<i class="ph-bold ph-check text-neutral-400 shrink-0"></i>' : ''}
                 </button>`).join('');
 
             modal.classList.remove('hidden');
@@ -3896,8 +4034,7 @@
         function moveSelectionTo(folderId) {
             closeTagOverview();
             if (!selectedCardIds.size) return;
-            if (folderId === selectionFolderId) { exitSelectionMode(); return; }
-            handleFolderDropMultiple(folderId);
+            handleFolderDropMultiple(folderId);   // skips cards already there
         }
 
         // Soft-delete everything selected with ONE timestamp, so Undo can bring
@@ -4710,7 +4847,7 @@
 
             const urls = appData.cards
                 .filter(c => !c.deletedAt && c.imageUrl)
-                .map(c => c.imageUrl)
+                .map(c => c.thumbUrl || c.imageUrl)
                 .filter(url => !preloadedImageUrls.has(url))
                 .slice(0, PRELOAD_MAX);
 
@@ -4749,8 +4886,11 @@
         }
 
         function toggleCardSelection(id) {
+            // Any folder: a selection can gather cards from all over. Taps in
+            // another folder used to be dropped without a word, which read as
+            // the app ignoring you.
             const card = appData.cards.find(c => c.id === id);
-            if (!card || card.folderId !== selectionFolderId) return;
+            if (!card) return;
 
             if (selectedCardIds.has(id)) {
                 selectedCardIds.delete(id);
@@ -4760,16 +4900,7 @@
             }
 
             // Update DOM directly for responsiveness (no full re-render)
-            const el = document.getElementById(`card-${id}`);
-            if (el) {
-                el.classList.toggle('is-selected', selectedCardIds.has(id));
-                const check = el.querySelector('.selection-check');
-                if (selectedCardIds.has(id) && !check) {
-                    el.querySelector('.group\\/image')?.insertAdjacentHTML('afterbegin', '<div class="selection-check"><i class="ph-bold ph-check"></i></div>');
-                } else if (!selectedCardIds.has(id) && check) {
-                    check.remove();
-                }
-            }
+            markSelectedInPlace(id, selectedCardIds.has(id));
             updateSelectionToolbar();
         }
 
@@ -4785,7 +4916,8 @@
         }
 
         async function handleFolderDropMultiple(targetFolderId) {
-            const cardsToMove = appData.cards.filter(c => selectedCardIds.has(c.id));
+            const cardsToMove = appData.cards.filter(c => selectedCardIds.has(c.id) && c.folderId !== targetFolderId);
+            if (!cardsToMove.length) { exitSelectionMode(); return; }
             const sourceFolderIds = new Set();
 
             const undo = cardsToMove.map(c => ({ c, folderId: c.folderId, order: c.order }));
@@ -4827,6 +4959,7 @@
         let pressInfo = null;   // pending press (pre-drag)
         let dragState = null;   // active drag session
         let justDragged = false; // swallow the click that follows a drop
+        let swallowTapOn = null; // card id whose release-click to swallow after a hold
         const PICKUP_MS = 450;
 
         function setupLongPress() {
@@ -4846,7 +4979,9 @@
             });
             // Eat the click that fires right after a drag so it doesn't open/edit the card
             wrapper.addEventListener('click', e => {
-                if (justDragged) { e.stopPropagation(); e.preventDefault(); }
+                const onHeld = swallowTapOn !== null && e.target.closest?.('.card')?.id === `card-${swallowTapOn}`;
+                if (justDragged || onHeld) { e.stopPropagation(); e.preventDefault(); }
+                swallowTapOn = null;
             }, true);
         }
 
@@ -4859,6 +4994,7 @@
             // entered selection mode or got stuck looking lifted.
             if (e.isPrimary === false) return;
             if (pressInfo?.timer) clearTimeout(pressInfo.timer);
+            swallowTapOn = null;   // a new press: the held card's release-click has passed
             const card = e.target.closest('.card');
             if (!card) return;
             if (e.target.closest('button, textarea, input, a, .notes-toggle')) return; // let controls work
@@ -4884,7 +5020,11 @@
             if (!selectionMode) {
                 enterSelectionInPlace(pressInfo.id);
             } else if (!selectedCardIds.has(pressInfo.id)) {
-                reanchorSelectionInPlace(pressInfo.id);
+                // Holding another card is "this one too", not "start over" —
+                // re-anchoring here threw away everything already picked.
+                selectedCardIds.add(pressInfo.id);
+                markSelectedInPlace(pressInfo.id, true);
+                updateSelectionToolbar();
             }
             document.getElementById(`card-${pressInfo.id}`)?.classList.add('card-lifted');
         }
@@ -4927,7 +5067,13 @@
             if (pressInfo.pickedUp) {
                 // picked up but never dragged → park in selection mode (multi-select entry)
                 document.getElementById(`card-${pressInfo.id}`)?.classList.remove('card-lifted');
-                if (selectionMode) transitionRender();
+                // Lifting the finger still fires a click on the card, and in
+                // selection mode a click toggles: the card you just held got
+                // unselected and, being the only one, ended selection outright.
+                // Only that card's click, so a quick tap on another one still counts.
+                const held = pressInfo.id;
+                swallowTapOn = held;
+                setTimeout(() => { if (swallowTapOn === held) swallowTapOn = null; }, 700);
             }
             pressInfo = null;
         }
@@ -4959,7 +5105,9 @@
             el.classList.toggle('is-selected', on);
             const check = el.querySelector('.selection-check');
             if (on && !check) {
-                el.querySelector('.group\\/image')?.insertAdjacentHTML('afterbegin', '<div class="selection-check"><i class="ph-bold ph-check"></i></div>');
+                // .shot, not .group/image: that wrapper went in the UI overhaul,
+                // so cards added by a tap got the blue ring but never a tick.
+                el.querySelector('.shot')?.insertAdjacentHTML('afterbegin', '<div class="selection-check"><i class="ph-bold ph-check"></i></div>');
             } else if (!on && check) {
                 check.remove();
             }
@@ -5002,7 +5150,8 @@
             pressInfo = null;
 
             anchorEl.classList.add('card-placeholder');
-            if (multi) ids.filter(x => x !== anchorId).forEach(x => document.getElementById(`card-${x}`)?.classList.add('card-hidden'));
+            if (multi) flipMove(() => ids.filter(x => x !== anchorId)
+                .forEach(x => document.getElementById(`card-${x}`)?.classList.add('card-hidden')));
 
             document.body.classList.add('global-dragging');
             // Open the header so the rail's folder names can take the drop.
@@ -5164,7 +5313,8 @@
 
             const anchorEl = document.getElementById(`card-${ds.anchorId}`);
             anchorEl?.classList.remove('card-placeholder', 'card-lifted');
-            ds.ids.forEach(x => document.getElementById(`card-${x}`)?.classList.remove('card-hidden'));
+            const unhide = () => ds.ids.forEach(x => document.getElementById(`card-${x}`)?.classList.remove('card-hidden'));
+            if (!ds.multi) unhide();
 
             // Swallow the trailing click
             justDragged = true;
@@ -5177,9 +5327,12 @@
             });
 
             if (ds.multi) {
+                // A selection can span folders, so even the anchor's own folder
+                // is a real destination for the others.
                 const dest = ds.railTarget || ds.curFolderId;
-                if (dest && dest !== ds.srcFolderId) handleFolderDropMultiple(dest);
-                else exitSelectionMode();
+                const moving = dest && appData.cards.some(c => selectedCardIds.has(c.id) && c.folderId !== dest);
+                if (moving) handleFolderDropMultiple(dest);
+                else { unhide(); exitSelectionMode(); }
                 return;
             }
 
@@ -5620,6 +5773,7 @@
             } finally {
                 uploadRunning = false;
             }
+            makeThumbsPending();
             renderTray();
             // Auto-clear once everything has landed cleanly
             if (uploadEntries.length && uploadEntries.every(e => e.state === 'done')) {
@@ -5683,6 +5837,7 @@
                 return setState('failed');
             }
 
+            thumbSources.set(id, entry.file);
             // --- Past this line the upload HAS succeeded: the image is in
             // storage and the row is written. Everything below is presentation,
             // and it used to sit inside the same try — so one throw in the
@@ -5723,7 +5878,7 @@
             // Per-attempt name: a retry after a half-failed write never reuses a
             // key, and the immutable image cache can't serve a stale object.
             const imagePath = `${collectionId}/${card.id}-${Date.now()}.png`;
-            const prev = { imagePath: card.imagePath, imageUrl: card.imageUrl };
+            const prev = { imagePath: card.imagePath, imageUrl: card.imageUrl, thumbPath: card.thumbPath, thumbUrl: card.thumbUrl };
             try {
                 const slash = imagePath.indexOf('/');
                 const upRes = await cloudFetch(
@@ -5737,6 +5892,7 @@
 
                 card.imagePath = imagePath;
                 card.imageUrl = getPublicImageUrl(imagePath);
+                card.thumbPath = null; card.thumbUrl = '';
                 const { error: dbError } = await saveState({ immediate: true });
                 if (dbError) throw new Error(String(dbError));
             } catch (e) {
@@ -5748,6 +5904,7 @@
             }
 
             entry.cardId = card.id;
+            thumbSources.set(card.id, entry.file);
             try {
                 render([card.id]);
                 preloadImages();
